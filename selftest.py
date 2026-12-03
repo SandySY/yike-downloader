@@ -1,0 +1,293 @@
+# -*- coding: utf-8 -*-
+"""无账号情况下的本地自测：验证清单分页、数据库、断点续传、失败重试。"""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+
+import core
+import httpx
+
+
+class RangeHandler(http.server.BaseHTTPRequestHandler):
+    DATA = b""
+
+    def do_GET(self):
+        data = self.DATA
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            s = rng[6:].split("-")[0]
+            start = int(s or 0)
+            chunk = data[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(data)-1}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self._data = data
+        self.text = json.dumps(data, ensure_ascii=False)
+
+    def json(self):
+        return self._data
+
+
+class FakeClient:
+    def __init__(self, pages):
+        self.pages = pages
+        self.i = 0
+
+    def get(self, url, params=None, timeout=None):
+        if "gettemplatevariable" in url:
+            return FakeResponse({"result": {"bdstoken": "test"}})
+        if "getuinfo" in url:
+            return FakeResponse({"errno": 0})
+        page = self.pages[self.i]
+        self.i += 1
+        return FakeResponse(page)
+
+    def close(self):
+        pass
+
+
+def test_cookie_and_meta():
+    c = core.parse_manual_cookie("BAIDUID=abc; BDUSS_BFESS=xyz; other=1")
+    assert c["BDUSS_BFESS"] == "xyz"
+    item = core.normalize_item({
+        "fsid": 123, "path": "/相机/IMG_0001.JPG", "size": 2048,
+        "md5": "abc", "shoot_time": 1700000000,
+        "extra_info": {"date_time": "2023:11:14 22:13:20"},
+    }, "image")
+    assert item["fsid"] == "123"
+    assert item["media_type"] == "image"
+    assert Path(core.rel_path_for(item, "年月")).as_posix().startswith("2023/2023-11/")
+    item2 = core.normalize_item({"fsid": 9, "path": "/视频/a.mp4", "size": 10}, "video")
+    assert core.media_type(item2) == "video"
+    print("[OK] Cookie 解析与文件命名")
+
+
+def test_manifest_and_db(tmp: Path):
+    db = core.Database(tmp / "t.db")
+    pages = [
+        {"errno": 0, "has_more": 1, "cursor": "c1", "list": [
+            {"fsid": 1, "path": "a.jpg", "size": 10, "extra_info": {"date_time": "2024:01:02 03:04:05"}},
+            {"fsid": 2, "path": "b.mp4", "size": 20},
+        ]},
+        {"errno": 0, "has_more": 0, "cursor": "", "list": [
+            {"fsid": 1, "path": "a.jpg", "size": 10},
+            {"fsid": 3, "path": "c.png", "size": 30},
+        ]},
+    ]
+    original = core.make_client
+    core.make_client = lambda cookies, timeout=60: FakeClient(pages)
+    try:
+        result = core.fetch_manifest({"BDUSS": "x"}, db, "全部", delay=0)
+    finally:
+        core.make_client = original
+    assert result.total == 3 and result.pages == 2
+    assert db.stats()["total"] == 3
+    assert db.claim_next()["fsid"] == "1"
+    db.mark_done("1", "2024/2024-01/x.jpg", 10)
+    db.mark_failed("2", "需要会员", 0, 1)
+    assert db.stats()["done"] == 1 and db.stats()["failed"] == 1
+    assert db.retry_failed() == 1
+    db.close()
+    print("[OK] 分页清单与任务库")
+
+
+def test_batch_and_archive(tmp: Path):
+    db = core.Database(tmp / "batch.db")
+    items = []
+    for i, (day, size) in enumerate([("2024:01:05 10:00:00", 100),
+                                     ("2024:01:20 10:00:00", 200),
+                                     ("2024:03:01 10:00:00", 300)], start=1):
+        items.append({
+            "fsid": str(i), "path": f"{i}.jpg", "name": f"{i}.jpg", "size": size,
+            "md5": "", "date_text": day, "shoot_time": 0,
+            "media_type": "image", "ext": ".jpg",
+        })
+    # normalize_item 会把 date_text 转成 shoot_time
+    items = [core.normalize_item({"fsid": it["fsid"], "path": it["path"], "size": it["size"],
+                                  "extra_info": {"date_time": it["date_text"]}}, "image") for it in items]
+    db.upsert_items(items)
+    filters = {"date_from": "2024-01-01", "date_to": "2024-01-31",
+               "max_count": 2, "max_gb": 0, "order": "最早优先"}
+    preview = db.preview_batch(filters)
+    assert preview["count"] == 2 and preview["size"] == 300
+    info = db.prepare_batch(filters)
+    assert info["count"] == 2 and info["batch_id"]
+    claimed = db.claim_next(info["batch_id"])
+    assert claimed["fsid"] == "1"
+    db.mark_done("1", "1.jpg", 100)
+    assert db.batch_stats(info["batch_id"])["done"] == 1
+    assert db.archive_done(info["batch_id"]) == 1
+    assert db.stats().get("archived") == 1
+    assert db.preview_batch(filters)["count"] == 1
+    # 刷新完整清单后，已备份走的文件不能被重置回待下载（否则会被重复下载）
+    db.upsert_items(items)
+    assert db.all_items()[0]["status"] == "archived"
+    assert db.stats().get("archived") == 1
+    assert db.preview_batch(filters)["count"] == 1
+    db.close()
+    print("[OK] 分批筛选与备份归档")
+
+
+def test_download_and_resume(tmp: Path):
+    data = bytes(range(256)) * 4096  # 1 MB
+    handler = type("H", (RangeHandler,), {"DATA": data})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/file.bin"
+
+    dl_dir = tmp / "download"
+    dl_dir.mkdir()
+    cfg = dict(core.DEFAULT_CONFIG)
+    cfg["download_dir"] = str(dl_dir)
+    cfg["concurrency"] = 1
+    cfg["retries"] = 2
+    cfg["organize"] = "不分类"
+
+    db = core.Database(tmp / "dl.db")
+    db.upsert_items([{
+        "fsid": "77", "path": "x.bin", "name": "x.bin", "size": len(data),
+        "md5": hashlib.md5(data).hexdigest(), "date_text": "", "shoot_time": 0,
+        "media_type": "image", "ext": ".bin",
+    }])
+    original = core.get_download_link
+    core.get_download_link = lambda client, fsid: url
+    try:
+        eng = core.DownloadEngine({"BDUSS": "x"}, db, cfg,
+                                  log_cb=lambda m: None, stats_cb=lambda s: None)
+        eng.start()
+        eng.wait(timeout=20)
+        p = dl_dir / core.rel_path_for(db.all_items()[0], "不分类")
+        assert p.exists() and p.read_bytes() == data, "首次下载内容不一致"
+
+        # 模拟中断：删掉一半文件，重新下载
+        p.write_bytes(data[:len(data) // 2])
+        db.reset_all()
+        eng2 = core.DownloadEngine({"BDUSS": "x"}, db, cfg,
+                                   log_cb=lambda m: None, stats_cb=lambda s: None)
+        eng2.start()
+        eng2.wait(timeout=20)
+        assert p.read_bytes() == data, "断点续传内容不一致"
+    finally:
+        core.get_download_link = original
+        db.close()
+        server.shutdown()
+    print("[OK] 下载与断点续传")
+
+
+def test_vip_error(tmp: Path):
+    db = core.Database(tmp / "vip.db")
+    db.upsert_items([{
+        "fsid": "88", "path": "v.mp4", "name": "v.mp4", "size": 100,
+        "md5": "", "date_text": "", "shoot_time": 0,
+        "media_type": "video", "ext": ".mp4",
+    }])
+    cfg = dict(core.DEFAULT_CONFIG)
+    cfg["download_dir"] = str(tmp / "vip")
+    cfg["concurrency"] = 1
+    cfg["retries"] = 1
+    original = core.get_download_link
+
+    def raise_vip(client, fsid):
+        raise core.VipRequired("需要会员才能下载该文件（errno=50007）")
+
+    core.get_download_link = raise_vip
+    try:
+        eng = core.DownloadEngine({"BDUSS": "x"}, db, cfg, log_cb=lambda m: None)
+        eng.start()
+        eng.wait(timeout=10)
+        assert db.stats()["failed"] == 1
+        assert "50007" in db.failed_items()[0]["error"]
+    finally:
+        core.get_download_link = original
+        db.close()
+    print("[OK] 会员错误提示")
+
+
+def test_transient_errors():
+    assert core.DownloadEngine._is_transient_error(httpx.ConnectError("boom"))
+    assert core.DownloadEngine._is_transient_error(httpx.ReadTimeout("timeout"))
+    assert core.DownloadEngine._is_transient_error(Exception("disconnected"))
+    assert not core.DownloadEngine._is_transient_error(core.VipRequired("vip"))
+    assert not core.DownloadEngine._is_transient_error(core.LoginRequired("login"))
+    assert not core.DownloadEngine._is_transient_error(core.ApiError(50007, "vip"))
+    print("[OK] 临时网络错误分类")
+
+
+def test_file_dates(tmp):
+    """下载后把文件时间回写成拍摄时间（EXIF 优先，云端时间兜底）。"""
+    p = tmp / "IMG_TEST.JPG"
+    p.write_bytes(b"\xff\xd8\xff\xe1" + b"Exif\x00\x00" + b"x" * 32 +
+                  b"2024:05:01 08:30:00" + b"\x00" * 64)
+    item = {"shoot_time": 1700000000}
+    ts = core.read_exif_datetime(p)
+    assert ts > 0, "EXIF 时间解析失败"
+    applied = core.apply_local_dates(p, item)
+    assert applied == ts
+    assert abs(p.stat().st_mtime - ts) < 2
+    # 没有 EXIF 的文件回落到云端记录时间
+    p2 = tmp / "IMG_NOEXIF.JPG"
+    p2.write_bytes(b"\xff\xd8" + b"\x00" * 100)
+    applied2 = core.apply_local_dates(p2, item)
+    assert applied2 == 1700000000
+    assert abs(p2.stat().st_mtime - 1700000000) < 2
+    print("[OK] 文件拍摄时间回写")
+
+
+def test_adaptive_limiter():
+    """百度掐断并发连接时的自动降路数与恢复。"""
+    lim = core.AdaptiveLimiter(8)
+    assert lim.limit == 8
+    lim.acquire(); lim.acquire()
+    assert lim.reduce() == 7
+    assert lim.reduce() == 6
+    lim.release(); lim.release()
+    for _ in range(30):
+        lim.acquire(); lim.release(); lim.note_success(8)
+    assert lim.limit == 7
+
+    assert core.DownloadEngine._is_capacity_rejected(httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body "
+        "(received 0 bytes, expected 1024)"))
+    assert not core.DownloadEngine._is_capacity_rejected(httpx.ReadTimeout("timeout"))
+    assert not core.DownloadEngine._is_capacity_rejected(core.VipRequired("vip"))
+    print("[OK] 并发闸门与掐断识别")
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="yike-selftest-"))
+    try:
+        test_cookie_and_meta()
+        test_manifest_and_db(tmp)
+        test_batch_and_archive(tmp)
+        test_download_and_resume(tmp)
+        test_vip_error(tmp)
+        test_transient_errors()
+        test_file_dates(tmp)
+        test_adaptive_limiter()
+        print("全部自测通过")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,21 @@
+# PyInstaller 构建中间产物（非交付物）
+build/
+build_new/
+dist_new/
+*.spec.bak
+*.exe.bak
+*.log
+*.old
+*.pyc
+__pycache__/
+
+# 本地运行时个人数据（Cookie / 配置 / 任务库 / 更新缓存）
+cookies.json
+config.json
+*.db
+*.db-wal
+*.db-shm
+updates/
+
+# 本地虚拟环境
+.venv/
